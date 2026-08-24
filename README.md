@@ -3,7 +3,8 @@
 An intelligent full-stack document processing and summarization platform. It ingests PDF documents and scanned images (via Optical Character Recognition), parses text structures, generates customizable multi-tier summaries (Short, Medium, Long), extracts key takeaways, and delivers actionable content improvement suggestions with readability metrics.
 
 ---
-
+##Deployment Link
+https://docusense-liard.vercel.app/
 ## 200-Word Approach Write-Up (Technical Assessment Deliverable)
 
 > **Approach Overview:**
@@ -121,7 +122,7 @@ An intelligent full-stack document processing and summarization platform. It ing
    npm run dev
    ```
 
-5. Open [http://localhost:3000](http://localhost:3000) in your browser.
+5. Open https://docusense-liard.vercel.app/ in your browser.
 
 ---
 
