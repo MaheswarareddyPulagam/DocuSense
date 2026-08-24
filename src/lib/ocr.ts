@@ -37,15 +37,10 @@ async function getWorker(
       });
 
       await worker.setParameters({
-        preserve_interword_spaces: "1",
-        user_defined_dpi: "300",
-
-        /*
-         * PSM 6 works well for normal document blocks and
-         * code-heavy pages where text is arranged in a block.
-         */
-        tessedit_pageseg_mode: "6",
-      });
+  preserve_interword_spaces: "1",
+  user_defined_dpi: "300",
+  tessedit_pageseg_mode: 6,
+});
 
       return worker;
     })();
