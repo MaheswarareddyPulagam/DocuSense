@@ -1,5 +1,5 @@
 import { createWorker, type Worker } from "tesseract.js";
-
+import { PSM } from "tesseract.js";
 export interface OCRProgress {
   status: string;
   progress: number;
@@ -36,10 +36,10 @@ async function getWorker(
         },
       });
 
-      await worker.setParameters({
+ await worker.setParameters({
   preserve_interword_spaces: "1",
   user_defined_dpi: "300",
-  tessedit_pageseg_mode: 6,
+  tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
 });
 
       return worker;
