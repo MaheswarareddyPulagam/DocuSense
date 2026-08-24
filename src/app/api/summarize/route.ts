@@ -1,68 +1,205 @@
 import { NextRequest, NextResponse } from "next/server";
 import { summarizeDocumentWithAI } from "@/lib/ai-service";
-import { SummaryFormat, SummaryLength } from "@/types";
+import {
+  SummaryFormat,
+  SummaryLength,
+} from "@/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+const MAX_TEXT_LENGTH = 30_000;
+const MAX_DOCUMENT_ID_LENGTH = 100;
+
+const validLengths: SummaryLength[] = [
+  "short",
+  "medium",
+  "long",
+];
+
+const validFormats: SummaryFormat[] = [
+  "bullets",
+  "structured",
+  "executive",
+];
+
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
+    /*
+     * ---------------------------------------------------------
+     * REQUEST SIZE PROTECTION
+     * ---------------------------------------------------------
+     */
 
-    const {
-      text,
-      length = "medium",
-      format = "structured",
-      documentId = "doc-1",
-    } = body;
+    const contentLength = request.headers.get("content-length");
 
-    // Validate document text
     if (
-      !text ||
-      typeof text !== "string" ||
-      text.trim().length === 0
+      contentLength &&
+      Number(contentLength) > 1_000_000
     ) {
       return NextResponse.json(
         {
           success: false,
-          error: "Document text is required for summarization.",
+          error: "Request is too large.",
+        },
+        { status: 413 }
+      );
+    }
+
+    /*
+     * ---------------------------------------------------------
+     * PARSE REQUEST
+     * ---------------------------------------------------------
+     */
+
+    let body: unknown;
+
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Invalid request body.",
         },
         { status: 400 }
       );
     }
 
-    // Validate summary length
-    const validLengths: SummaryLength[] = [
-      "short",
-      "medium",
-      "long",
-    ];
+    if (
+      typeof body !== "object" ||
+      body === null
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Invalid request body.",
+        },
+        { status: 400 }
+      );
+    }
 
-    // Validate summary format
-    const validFormats: SummaryFormat[] = [
-      "bullets",
-      "structured",
-      "executive",
-    ];
+    const data = body as Record<string, unknown>;
 
-    const chosenLength: SummaryLength = validLengths.includes(length)
-      ? length
-      : "medium";
+    const text =
+      typeof data.text === "string"
+        ? data.text.trim()
+        : "";
 
-    const chosenFormat: SummaryFormat = validFormats.includes(format)
-      ? format
-      : "structured";
+    const length =
+      typeof data.length === "string"
+        ? data.length
+        : "medium";
 
-    // Gemini API key is now handled completely by the backend.
-    // summarizeDocumentWithAI should read GEMINI_API_KEY
-    // from process.env inside lib/ai-service.ts.
+    const format =
+      typeof data.format === "string"
+        ? data.format
+        : "structured";
+
+    const documentId =
+      typeof data.documentId === "string"
+        ? data.documentId.trim()
+        : "doc-1";
+
+    /*
+     * ---------------------------------------------------------
+     * TEXT VALIDATION
+     * ---------------------------------------------------------
+     */
+
+    if (!text) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "Document text is required for summarization.",
+        },
+        { status: 400 }
+      );
+    }
+
+    if (text.length > MAX_TEXT_LENGTH) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "Document text exceeds the maximum supported length.",
+        },
+        { status: 413 }
+      );
+    }
+
+    /*
+     * ---------------------------------------------------------
+     * DOCUMENT ID VALIDATION
+     * ---------------------------------------------------------
+     */
+
+    if (
+      documentId.length === 0 ||
+      documentId.length > MAX_DOCUMENT_ID_LENGTH
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Invalid document ID.",
+        },
+        { status: 400 }
+      );
+    }
+
+    /*
+     * Prevent unexpected control characters.
+     */
+    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(documentId)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Invalid document ID.",
+        },
+        { status: 400 }
+      );
+    }
+
+    /*
+     * ---------------------------------------------------------
+     * SUMMARY OPTIONS
+     * ---------------------------------------------------------
+     */
+
+    const chosenLength: SummaryLength =
+      validLengths.includes(
+        length as SummaryLength
+      )
+        ? (length as SummaryLength)
+        : "medium";
+
+    const chosenFormat: SummaryFormat =
+      validFormats.includes(
+        format as SummaryFormat
+      )
+        ? (format as SummaryFormat)
+        : "structured";
+
+    /*
+     * ---------------------------------------------------------
+     * GEMINI / OFFLINE SUMMARY
+     * ---------------------------------------------------------
+     */
+
     const { summary, analysis } =
       await summarizeDocumentWithAI({
-        text: text.trim(),
+        text,
         length: chosenLength,
         format: chosenFormat,
         documentId,
       });
+
+    /*
+     * ---------------------------------------------------------
+     * RESPONSE
+     * ---------------------------------------------------------
+     */
 
     return NextResponse.json({
       success: true,
@@ -70,17 +207,21 @@ export async function POST(request: NextRequest) {
       analysis,
     });
   } catch (error: unknown) {
-    console.error("[API summarize] Error:", error);
+    /*
+     * Never expose internal Gemini/API errors
+     * directly to the browser.
+     */
 
-    const message =
-      error instanceof Error
-        ? error.message
-        : "An error occurred during summarization.";
+    console.error(
+      "[API summarize] Internal error:",
+      error
+    );
 
     return NextResponse.json(
       {
         success: false,
-        error: message,
+        error:
+          "Unable to generate the summary. Please try again.",
       },
       { status: 500 }
     );

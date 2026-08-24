@@ -1,259 +1,468 @@
-import { cleanExtractedText, extractTextFromImage } from './ocr';
+import * as pdfjsLib from "pdfjs-dist";
 
-export interface PDFExtractionProgress {
-  status: string;
-  progress: number; // 0 to 1
-  currentPage?: number;
-  totalPages?: number;
-}
+import {
+  recognizeCanvas,
+  OCRProgress,
+} from "./ocr";
 
-export interface PDFExtractionResult {
-  pageCount: number;
+export interface PdfOCRResult {
   extractedText: string;
+  pageCount: number;
   nativeTextPages: number[];
   ocrPages: number[];
+}
+
+interface PageTextResult {
+  text: string;
   wordCount: number;
   characterCount: number;
 }
 
 /**
- * Checks whether extracted native text on a single page is meaningful
- * and contains sufficient content, or if it represents an empty/scanned page.
+ * Configure PDF.js worker.
  */
-function isTextMeaningful(text: string): boolean {
-  if (!text) return false;
-  const clean = text.trim();
-  if (clean.length < 25) return false;
-
-  // Check for presence of real words (2 or more letters/digits)
-  const words = clean.match(/[a-zA-Z0-9]{2,}/g) || [];
-  return words.length >= 6;
+if (
+  typeof window !== "undefined" &&
+  pdfjsLib.GlobalWorkerOptions
+) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    "/pdf.worker.min.mjs";
 }
 
 /**
- * Page-aware Hybrid PDF Text Extractor.
- * Inspects each page individually:
- * - Attempts native text extraction.
- * - If page has insufficient text, runs OCR on that specific page.
- * - Combines all pages in sequential order with "--- Page X ---" headers.
- * - Preserves partial successes even if an individual page encounters an OCR error.
+ * Extract selectable/native PDF text.
  */
-export async function extractTextFromPdfPageAware(
-  file: File,
-  onProgress?: (progress: PDFExtractionProgress) => void
-): Promise<PDFExtractionResult> {
-  if (typeof window === 'undefined') {
-    throw new Error('extractTextFromPdfPageAware must run in the browser.');
-  }
+async function extractNativePageText(
+  page: any
+): Promise<PageTextResult> {
+  const content =
+    await page.getTextContent();
 
-  // Dynamically import PDF.js in the browser
-  const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const items =
+    content.items || [];
 
-  // Configure worker safely from local public folder
-  if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
-  }
+  const textParts: string[] = [];
 
-  onProgress?.({
-    status: 'Reading PDF document structure...',
-    progress: 0.05,
-  });
-
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({
-    data: new Uint8Array(arrayBuffer),
-    useSystemFonts: true,
-  });
-
-  const pdfDoc = await loadingTask.promise;
-  const totalPages = pdfDoc.numPages;
-
-  if (totalPages === 0) {
-    throw new Error('The uploaded PDF document contains 0 pages.');
-  }
-
-  const nativeTextPages: number[] = [];
-  const ocrPages: number[] = [];
-  const pageResults: { pageNum: number; text: string; isOcr: boolean; error?: string }[] = [];
-
-  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-    const baseProgress = (pageNum - 1) / totalPages;
-
-    onProgress?.({
-      status: `Inspecting page ${pageNum} of ${totalPages}...`,
-      progress: baseProgress,
-      currentPage: pageNum,
-      totalPages,
-    });
-
-    const page = await pdfDoc.getPage(pageNum);
-
-    // 1. Attempt native text extraction
-    let nativePageText = '';
-    try {
-      const textContent = await page.getTextContent();
-      let lastY: number | null = null;
-      let lineBuffer = '';
-
-      for (const item of textContent.items as any[]) {
-        if (typeof item.str === 'string') {
-          const currentY = item.transform ? item.transform[5] : null;
-
-          if (lastY !== null && currentY !== null && Math.abs(currentY - lastY) > 4) {
-            nativePageText += (nativePageText ? '\n' : '') + lineBuffer.trim();
-            lineBuffer = item.str;
-          } else {
-            if (lineBuffer && !lineBuffer.endsWith(' ') && !item.str.startsWith(' ')) {
-              lineBuffer += ' ';
-            }
-            lineBuffer += item.str;
-          }
-          lastY = currentY;
-        }
-      }
-
-      if (lineBuffer.trim()) {
-        nativePageText += (nativePageText ? '\n' : '') + lineBuffer.trim();
-      }
-
-      nativePageText = cleanExtractedText(nativePageText);
-    } catch (e) {
-      console.warn(`[PDF Extractor] Native extraction failed on page ${pageNum}, will attempt OCR:`, e);
-      nativePageText = '';
-    }
-
-    // 2. Check if native text is meaningful
-    if (isTextMeaningful(nativePageText)) {
-      nativeTextPages.push(pageNum);
-      pageResults.push({
-        pageNum,
-        text: nativePageText,
-        isOcr: false,
-      });
-
-      onProgress?.({
-        status: `Extracted native text from page ${pageNum}/${totalPages}`,
-        progress: pageNum / totalPages,
-        currentPage: pageNum,
-        totalPages,
-      });
-      continue;
-    }
-
-    // 3. Page has no/insufficient native text -> Fall back to OCR on this page
-    ocrPages.push(pageNum);
-
-    onProgress?.({
-      status: `Rendering page ${pageNum}/${totalPages} for OCR...`,
-      progress: baseProgress + (0.3 / totalPages),
-      currentPage: pageNum,
-      totalPages,
-    });
-
-    try {
-      // Render at scale 2.0 for sharp OCR text recognition
-      const viewport = page.getViewport({ scale: 2.0 });
-      const canvas = document.createElement('canvas');
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
-      const ctx = canvas.getContext('2d');
-
-      if (!ctx) {
-        throw new Error(`Failed to create 2D canvas context for page ${pageNum}.`);
-      }
-
-      await page.render({
-        canvasContext: ctx,
-        viewport,
-      }).promise;
-
-      // Convert canvas to PNG blob
-      const blob = await new Promise<Blob | null>((resolve) => {
-        canvas.toBlob(resolve, 'image/png');
-      });
-
-      // Free canvas memory
-      canvas.width = 0;
-      canvas.height = 0;
-
-      if (!blob) {
-        throw new Error(`Failed to rasterize page ${pageNum} for OCR.`);
-      }
-
-      // Run Tesseract OCR on this rendered page image
-      const { text: ocrText } = await extractTextFromImage(blob, (p) => {
-        const pagePortion = (p.progress || 0) / totalPages;
-        const totalProgress = Math.min(0.99, baseProgress + pagePortion);
-
-        onProgress?.({
-          status: `OCR on page ${pageNum}/${totalPages} (${Math.round((p.progress || 0) * 100)}%)`,
-          progress: totalProgress,
-          currentPage: pageNum,
-          totalPages,
-        });
-      });
-
-      const cleanedOcr = cleanExtractedText(ocrText);
-      pageResults.push({
-        pageNum,
-        text: cleanedOcr || `[No legible text found on page ${pageNum}]`,
-        isOcr: true,
-      });
-    } catch (pageErr: any) {
-      console.warn(`[PDF OCR] Error during OCR on page ${pageNum}:`, pageErr);
-      pageResults.push({
-        pageNum,
-        text: `[OCR extraction failed on page ${pageNum}: ${pageErr?.message || 'Unreadable page'}]`,
-        isOcr: true,
-        error: pageErr?.message,
-      });
+  for (const item of items) {
+    if (
+      item &&
+      typeof item.str === "string"
+    ) {
+      textParts.push(
+        item.str
+      );
     }
   }
 
-  // 4. Combine all pages in sequence with headers
-  const formattedSections: string[] = [];
-  for (const item of pageResults) {
-    if (item.text && item.text.trim()) {
-      const header = totalPages > 1 ? `--- Page ${item.pageNum} ---` : '';
-      formattedSections.push(header ? `${header}\n${item.text.trim()}` : item.text.trim());
-    }
-  }
+  const text =
+    textParts
+      .join(" ")
+      .replace(/[ \t]+/g, " ")
+      .trim();
 
-  const combinedText = formattedSections.join('\n\n').trim();
-
-  if (!combinedText) {
-    throw new Error('No legible text could be extracted from any page in this PDF document.');
-  }
-
-  const words = combinedText.match(/\b[a-zA-Z0-9'-]+\b/g) || [];
-
-  onProgress?.({
-    status: `Extracted ${totalPages} page(s) (${nativeTextPages.length} native, ${ocrPages.length} OCR)`,
-    progress: 1.0,
-    currentPage: totalPages,
-    totalPages,
-  });
+  const words =
+    text.match(
+      /\b[\w'-]+\b/g
+    ) || [];
 
   return {
-    pageCount: totalPages,
-    extractedText: combinedText,
-    nativeTextPages,
-    ocrPages,
-    wordCount: words.length,
-    characterCount: combinedText.length,
+    text,
+    wordCount:
+      words.length,
+    characterCount:
+      text.length,
   };
 }
 
 /**
- * Backwards compatible alias for full scanned PDF OCR
+ * Determine whether native PDF extraction is
+ * strong enough to use directly.
+ *
+ * We OCR pages when native extraction is:
+ * - empty
+ * - extremely short
+ * - only a few words
+ *
+ * We intentionally avoid OCR'ing every page because
+ * selectable PDFs are normally more accurate than OCR.
  */
-export async function extractTextFromScannedPdf(
+function shouldUseOCR(
+  result: PageTextResult
+): boolean {
+  const text =
+    result.text.trim();
+
+  if (!text) {
+    return true;
+  }
+
+  if (
+    result.wordCount < 8
+  ) {
+    return true;
+  }
+
+  if (
+    result.characterCount < 40
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Render a PDF page at OCR-friendly resolution.
+ */
+async function renderPageForOCR(
+  page: any
+): Promise<HTMLCanvasElement> {
+  /*
+   * Higher resolution improves recognition of:
+   *
+   * - small fonts
+   * - code
+   * - punctuation
+   * - numbers
+   *
+   * but we cap the canvas through the browser's
+   * natural rendering limits.
+   */
+  const OCR_SCALE = 2.5;
+
+  const viewport =
+    page.getViewport({
+      scale: OCR_SCALE,
+    });
+
+  const canvas =
+    document.createElement(
+      "canvas"
+    );
+
+  canvas.width =
+    Math.ceil(
+      viewport.width
+    );
+
+  canvas.height =
+    Math.ceil(
+      viewport.height
+    );
+
+  const context =
+    canvas.getContext(
+      "2d",
+      {
+        willReadFrequently: true,
+      }
+    );
+
+  if (!context) {
+    throw new Error(
+      "Unable to create PDF OCR canvas."
+    );
+  }
+
+  context.imageSmoothingEnabled =
+    true;
+
+  context.imageSmoothingQuality =
+    "high";
+
+  await page.render({
+    canvasContext: context,
+    viewport,
+  }).promise;
+
+  return canvas;
+}
+
+/**
+ * Add a page boundary so downstream AI analysis
+ * understands the original document structure.
+ */
+function formatPage(
+  pageNumber: number,
+  text: string
+): string {
+  const cleaned =
+    text.trim();
+
+  if (!cleaned) {
+    return "";
+  }
+
+  return [
+    `--- Page ${pageNumber} ---`,
+    cleaned,
+  ].join("\n");
+}
+
+/**
+ * Clean only structural whitespace.
+ *
+ * Do not perform semantic replacements here.
+ */
+function cleanExtractedDocument(
+  text: string
+): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/\u00a0/g, " ")
+    .replace(
+      /[ \t]+$/gm,
+      ""
+    )
+    .replace(
+      /\n{5,}/g,
+      "\n\n\n"
+    )
+    .trim();
+}
+
+/**
+ * Page-aware PDF extraction.
+ *
+ * Strategy:
+ *
+ * 1. Try native PDF text extraction.
+ * 2. Use native text when it is sufficiently complete.
+ * 3. OCR only weak/scanned pages.
+ * 4. Preserve page boundaries.
+ * 5. Pass OCR uncertainty downstream instead of
+ *    blindly "correcting" document content.
+ */
+export async function extractTextFromPdfPageAware(
   file: File,
-  onProgress?: (progress: PDFExtractionProgress) => void
-): Promise<{ text: string; pageCount: number }> {
-  const result = await extractTextFromPdfPageAware(file, onProgress);
+  onProgress?: (
+    progress: OCRProgress
+  ) => void
+): Promise<PdfOCRResult> {
+  if (
+    typeof window === "undefined"
+  ) {
+    throw new Error(
+      "PDF OCR must run in the browser."
+    );
+  }
+
+  onProgress?.({
+    status: "Loading PDF...",
+    progress: 0,
+  });
+
+  const arrayBuffer =
+    await file.arrayBuffer();
+
+  const pdf =
+    await pdfjsLib
+      .getDocument({
+        data: arrayBuffer,
+      })
+      .promise;
+
+  const pageCount =
+    pdf.numPages;
+
+  const nativeTextPages: number[] =
+    [];
+
+  const ocrPages: number[] =
+    [];
+
+  const pageTexts: string[] =
+    [];
+
+  /*
+   * Process pages sequentially.
+   *
+   * Tesseract is CPU/memory intensive, so running
+   * many OCR workers simultaneously is unnecessary.
+   */
+  for (
+    let pageNumber = 1;
+    pageNumber <= pageCount;
+    pageNumber++
+  ) {
+    const page =
+      await pdf.getPage(
+        pageNumber
+      );
+
+    const baseProgress =
+      (pageNumber - 1) /
+      pageCount;
+
+    onProgress?.({
+      status:
+        `Inspecting page ${pageNumber} of ${pageCount}...`,
+      progress:
+        baseProgress,
+      currentPage:
+        pageNumber,
+      totalPages:
+        pageCount,
+    });
+
+    const native =
+      await extractNativePageText(
+        page
+      );
+
+    /*
+     * =====================================================
+     * NATIVE PDF TEXT
+     * =====================================================
+     */
+    if (
+      !shouldUseOCR(native)
+    ) {
+      nativeTextPages.push(
+        pageNumber
+      );
+
+      pageTexts.push(
+        formatPage(
+          pageNumber,
+          native.text
+        )
+      );
+
+      onProgress?.({
+        status:
+          `Extracted text from page ${pageNumber}.`,
+        progress:
+          pageNumber /
+          pageCount,
+        currentPage:
+          pageNumber,
+        totalPages:
+          pageCount,
+      });
+
+      continue;
+    }
+
+    /*
+     * =====================================================
+     * OCR PAGE
+     * =====================================================
+     */
+    ocrPages.push(
+      pageNumber
+    );
+
+    onProgress?.({
+      status:
+        `Rendering scanned page ${pageNumber} for OCR...`,
+      progress:
+        baseProgress +
+        0.1 / pageCount,
+      currentPage:
+        pageNumber,
+      totalPages:
+        pageCount,
+    });
+
+    const canvas =
+      await renderPageForOCR(
+        page
+      );
+
+    onProgress?.({
+      status:
+        `Recognizing scanned page ${pageNumber}...`,
+      progress:
+        baseProgress +
+        0.4 / pageCount,
+      currentPage:
+        pageNumber,
+      totalPages:
+        pageCount,
+    });
+
+    const ocr =
+      await recognizeCanvas(
+        canvas,
+        (progress) => {
+          const localProgress =
+            progress.progress ||
+            0;
+
+          onProgress?.({
+            status:
+              `OCR page ${pageNumber}...`,
+            progress:
+              baseProgress +
+              (
+                0.4 +
+                localProgress *
+                  0.55
+              ) /
+                pageCount,
+            currentPage:
+              pageNumber,
+            totalPages:
+              pageCount,
+          });
+        }
+      );
+
+    const ocrText =
+      ocr.text.trim();
+
+    /*
+     * If OCR produces nothing but native extraction
+     * contains something, preserve the native text.
+     */
+    const finalPageText =
+      ocrText.length > 0
+        ? ocrText
+        : native.text;
+
+    pageTexts.push(
+      formatPage(
+        pageNumber,
+        finalPageText
+      )
+    );
+
+    onProgress?.({
+      status:
+        `Completed page ${pageNumber}.`,
+      progress:
+        pageNumber /
+        pageCount,
+      currentPage:
+        pageNumber,
+      totalPages:
+        pageCount,
+    });
+  }
+
+  const extractedText =
+    cleanExtractedDocument(
+      pageTexts
+        .filter(Boolean)
+        .join("\n\n")
+    );
+
+  onProgress?.({
+    status:
+      "PDF extraction complete",
+    progress: 1,
+    currentPage:
+      pageCount,
+    totalPages:
+      pageCount,
+  });
+
   return {
-    text: result.extractedText,
-    pageCount: result.pageCount,
+    extractedText,
+    pageCount,
+    nativeTextPages,
+    ocrPages,
   };
 }

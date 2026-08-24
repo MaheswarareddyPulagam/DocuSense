@@ -1,206 +1,470 @@
-import { createWorker } from 'tesseract.js';
+import { createWorker, type Worker } from "tesseract.js";
 
 export interface OCRProgress {
   status: string;
-  progress: number; // 0 to 1
+  progress: number;
+  currentPage?: number;
+  totalPages?: number;
+}
+
+export interface OCRResult {
+  text: string;
+  confidence?: number;
+}
+
+let workerPromise: Promise<Worker> | null = null;
+
+/**
+ * Reuse one Tesseract worker.
+ *
+ * Creating a worker for every page is expensive and can cause
+ * significant browser memory usage.
+ */
+async function getWorker(
+  onProgress?: (progress: OCRProgress) => void
+): Promise<Worker> {
+  if (!workerPromise) {
+    workerPromise = (async () => {
+      const worker = await createWorker("eng", 1, {
+        logger: (message) => {
+          if (message.status === "recognizing text") {
+            onProgress?.({
+              status: "Recognizing text...",
+              progress: message.progress,
+            });
+          }
+        },
+      });
+
+      await worker.setParameters({
+        preserve_interword_spaces: "1",
+        user_defined_dpi: "300",
+
+        /*
+         * PSM 6 works well for normal document blocks and
+         * code-heavy pages where text is arranged in a block.
+         */
+        tessedit_pageseg_mode: "6",
+      });
+
+      return worker;
+    })();
+  }
+
+  return workerPromise;
 }
 
 /**
- * Robust text cleaner that normalizes whitespace, fixes line wraps,
- * removes excessive blank lines, and preserves dates, numbers, and punctuation.
+ * Load an image File into an HTMLImageElement.
  */
-export function cleanExtractedText(rawText: string): string {
-  if (!rawText) return '';
+async function loadImage(file: File): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const image = new Image();
 
-  // 1. Normalize carriage returns and non-breaking spaces
-  let text = rawText
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .replace(/\u00A0/g, ' ')
-    .replace(/[\u200B-\u200D\uFEFF]/g, '');
+    image.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(image);
+    };
 
-  // 2. Fix broken hyphenated words at line breaks (e.g. "comprehen-\nsive" -> "comprehensive")
-  text = text.replace(/([a-zA-Z]{2,})-\n\s*([a-zA-Z]{2,})/g, '$1$2');
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(
+        new Error("Unable to load image for OCR.")
+      );
+    };
 
-  // 3. Normalize horizontal whitespace per line (tabs, multiple spaces) without merging lines
-  const lines = text.split('\n').map((line) => {
-    // Collapse multiple horizontal spaces into one, trim ends
-    return line.replace(/[ \t]+/g, ' ').trim();
+    image.src = url;
+  });
+}
+
+/**
+ * Preprocess an image before OCR.
+ *
+ * Goals:
+ * - enlarge small scans
+ * - convert to grayscale
+ * - improve contrast
+ * - reduce light background noise
+ * - preserve thin characters
+ *
+ * We deliberately avoid aggressive thresholding because it
+ * can destroy punctuation, decimal points, code symbols,
+ * and thin characters.
+ */
+function preprocessImage(
+  source: HTMLImageElement | HTMLCanvasElement
+): HTMLCanvasElement {
+  const sourceWidth = source.width;
+  const sourceHeight = source.height;
+
+  const MAX_DIMENSION = 5000;
+
+  let scale = 2;
+
+  const maxSourceDimension = Math.max(
+    sourceWidth,
+    sourceHeight
+  );
+
+  if (maxSourceDimension * scale > MAX_DIMENSION) {
+    scale = MAX_DIMENSION / maxSourceDimension;
+  }
+
+  const width = Math.max(
+    1,
+    Math.round(sourceWidth * scale)
+  );
+
+  const height = Math.max(
+    1,
+    Math.round(sourceHeight * scale)
+  );
+
+  const canvas = document.createElement("canvas");
+
+  canvas.width = width;
+  canvas.height = height;
+
+  const ctx = canvas.getContext("2d", {
+    willReadFrequently: true,
   });
 
-  // 4. Rebuild text while removing excessive blank lines (> 2 newlines -> 2 newlines)
-  const cleanedLines: string[] = [];
-  let consecutiveEmpty = 0;
+  if (!ctx) {
+    throw new Error(
+      "Unable to create OCR processing canvas."
+    );
+  }
 
-  for (const line of lines) {
-    if (line.length === 0) {
-      consecutiveEmpty++;
-      if (consecutiveEmpty <= 1) {
-        cleanedLines.push('');
-      }
-    } else {
-      consecutiveEmpty = 0;
-      cleanedLines.push(line);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+
+  ctx.drawImage(
+    source,
+    0,
+    0,
+    width,
+    height
+  );
+
+  const imageData = ctx.getImageData(
+    0,
+    0,
+    width,
+    height
+  );
+
+  const data = imageData.data;
+
+  /*
+   * Grayscale + moderate contrast enhancement.
+   */
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+
+    let gray =
+      0.299 * r +
+      0.587 * g +
+      0.114 * b;
+
+    gray =
+      (gray - 128) * 1.25 +
+      128;
+
+    gray = Math.max(
+      0,
+      Math.min(255, gray)
+    );
+
+    data[i] = gray;
+    data[i + 1] = gray;
+    data[i + 2] = gray;
+  }
+
+  ctx.putImageData(
+    imageData,
+    0,
+    0
+  );
+
+  /*
+   * Mild sharpening.
+   *
+   * This improves character edges without using
+   * aggressive binary thresholding.
+   */
+  const processed = ctx.getImageData(
+    0,
+    0,
+    width,
+    height
+  );
+
+  const src = processed.data;
+  const output = new Uint8ClampedArray(src);
+
+  const index = (
+    x: number,
+    y: number
+  ) =>
+    (y * width + x) * 4;
+
+  for (
+    let y = 1;
+    y < height - 1;
+    y++
+  ) {
+    for (
+      let x = 1;
+      x < width - 1;
+      x++
+    ) {
+      const center = index(x, y);
+
+      const top = index(
+        x,
+        y - 1
+      );
+
+      const bottom = index(
+        x,
+        y + 1
+      );
+
+      const left = index(
+        x - 1,
+        y
+      );
+
+      const right = index(
+        x + 1,
+        y
+      );
+
+      const value =
+        src[center] * 5 -
+        src[top] -
+        src[bottom] -
+        src[left] -
+        src[right];
+
+      const sharpened = Math.max(
+        0,
+        Math.min(
+          255,
+          value
+        )
+      );
+
+      output[center] = sharpened;
+      output[center + 1] = sharpened;
+      output[center + 2] = sharpened;
     }
   }
 
-  return cleanedLines.join('\n').trim();
+  processed.data.set(output);
+
+  ctx.putImageData(
+    processed,
+    0,
+    0
+  );
+
+  return canvas;
 }
 
 /**
- * Preprocesses an image in the browser:
- * - Upscales low-resolution images for optimal OCR recognition (min 1500px on long edge)
- * - Converts to grayscale
- * - Applies contrast enhancement to sharpen text against noisy/faint backgrounds
+ * Clean structural OCR artifacts.
+ *
+ * IMPORTANT:
+ *
+ * We intentionally do NOT replace words such as:
+ *
+ *   "Cornmand" -> "Command"
+ *   "ft9t" -> "$gt"
+ *
+ * because those replacements can corrupt legitimate
+ * document content.
+ *
+ * Semantic correction is handled later by Gemini,
+ * where surrounding context is available.
  */
-export async function preprocessImageForOcr(
-  imageSource: string | File | Blob
-): Promise<Blob | File | string> {
-  if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return imageSource;
-  }
+function cleanOCRText(
+  text: string
+): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
 
-  try {
-    let imgBitmap: ImageBitmap;
+    // Normalize unusual non-breaking spaces.
+    .replace(/\u00a0/g, " ")
 
-    if (typeof imageSource !== 'string') {
-      imgBitmap = await createImageBitmap(imageSource);
-    } else {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.src = imageSource;
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-      });
-      imgBitmap = await createImageBitmap(img);
-    }
+    // Remove null/control characters while preserving newlines.
+    .replace(
+      /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g,
+      ""
+    )
 
-    const origWidth = imgBitmap.width;
-    const origHeight = imgBitmap.height;
+    // Avoid extreme horizontal whitespace.
+    .replace(/[ \t]{4,}/g, "   ")
 
-    // Target minimum dimension on longest edge for crisp OCR character recognition
-    const targetLongEdge = 2000;
-    const currentLongEdge = Math.max(origWidth, origHeight);
-    let scale = 1.0;
+    // Avoid excessive blank lines.
+    .replace(/\n{5,}/g, "\n\n\n")
 
-    if (currentLongEdge < targetLongEdge) {
-      scale = Math.min(2.5, targetLongEdge / currentLongEdge);
-    } else if (currentLongEdge > 3200) {
-      scale = 3200 / currentLongEdge; // Avoid excessively massive canvases that cause memory pressure
-    }
+    // Remove trailing whitespace.
+    .replace(/[ \t]+$/gm, "")
 
-    const width = Math.round(origWidth * scale);
-    const height = Math.round(origHeight * scale);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-
-    if (!ctx) {
-      return imageSource;
-    }
-
-    // High quality scaling
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(imgBitmap, 0, 0, width, height);
-
-    // Pixel-level Grayscale & Contrast Enhancement
-    const imageData = ctx.getImageData(0, 0, width, height);
-    const data = imageData.data;
-    const len = data.length;
-
-    // First pass: find min and max luminance for auto-levels contrast stretching
-    let minL = 255;
-    let maxL = 0;
-
-    for (let i = 0; i < len; i += 4) {
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
-      // Rec. 601 Luminance
-      const l = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
-      if (l < minL) minL = l;
-      if (l > maxL) maxL = l;
-    }
-
-    const range = maxL - minL || 1;
-
-    // Second pass: apply contrast stretch and mild binarization curve
-    for (let i = 0; i < len; i += 4) {
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
-      const l = 0.299 * r + 0.587 * g + 0.114 * b;
-
-      // Linear stretch
-      let norm = ((l - minL) / range) * 255;
-
-      // High-contrast S-curve to darken dark ink and lighten light background
-      if (norm < 128) {
-        norm = Math.max(0, norm * 0.85);
-      } else {
-        norm = Math.min(255, norm * 1.12);
-      }
-
-      data[i] = norm;
-      data[i + 1] = norm;
-      data[i + 2] = norm;
-    }
-
-    ctx.putImageData(imageData, 0, 0);
-
-    const processedBlob = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob(resolve, 'image/png');
-    });
-
-    // Free memory
-    canvas.width = 0;
-    canvas.height = 0;
-    imgBitmap.close();
-
-    return processedBlob || imageSource;
-  } catch (err) {
-    console.warn('[OCR Preprocessing] Failed to preprocess image, falling back to original source:', err);
-    return imageSource;
-  }
+    .trim();
 }
 
 /**
- * Main OCR Extraction function using Tesseract.js with preprocessing and text cleaning.
+ * Basic OCR quality estimation.
+ *
+ * This does NOT determine whether text is correct.
+ * It only helps the rest of the pipeline understand
+ * whether the OCR result is likely noisy.
+ */
+function calculateOCRQuality(
+  text: string,
+  confidence?: number
+): number {
+  if (!text.trim()) {
+    return 0;
+  }
+
+  const words =
+    text.match(
+      /\b[\w'-]+\b/g
+    ) || [];
+
+  const suspiciousTokens =
+    text.match(
+      /[^\x20-\x7E\n\t]/g
+    ) || [];
+
+  const wordScore = Math.min(
+    100,
+    words.length > 30
+      ? 100
+      : words.length * 3
+  );
+
+  const confidenceScore =
+    typeof confidence === "number"
+      ? confidence
+      : 60;
+
+  const suspiciousPenalty = Math.min(
+    25,
+    suspiciousTokens.length * 0.5
+  );
+
+  return Math.max(
+    0,
+    Math.round(
+      confidenceScore * 0.7 +
+      wordScore * 0.3 -
+      suspiciousPenalty
+    )
+  );
+}
+
+/**
+ * Run Tesseract against a processed canvas.
+ */
+export async function recognizeCanvas(
+  canvas: HTMLCanvasElement,
+  onProgress?: (
+    progress: OCRProgress
+  ) => void
+): Promise<OCRResult> {
+  const worker =
+    await getWorker(onProgress);
+
+  const result =
+    await worker.recognize(canvas);
+
+  const text =
+    cleanOCRText(
+      result.data.text || ""
+    );
+
+  const confidence =
+    result.data.confidence;
+
+  return {
+    text,
+    confidence,
+  };
+}
+
+/**
+ * OCR for normal image uploads.
  */
 export async function extractTextFromImage(
-  imageSource: string | File | Blob,
-  onProgress?: (progress: OCRProgress) => void
-): Promise<{ text: string; confidence: number }> {
-  // Preprocess image for maximum OCR accuracy
-  const preprocessed = await preprocessImageForOcr(imageSource);
+  file: File,
+  onProgress?: (
+    progress: OCRProgress
+  ) => void
+): Promise<OCRResult> {
+  if (
+    typeof window === "undefined"
+  ) {
+    throw new Error(
+      "Image OCR must run in the browser."
+    );
+  }
 
-  // Initialize Tesseract worker
-  const worker = await createWorker('eng', 1, {
-    logger: (m) => {
-      if (onProgress && m.status && typeof m.progress === 'number') {
-        onProgress({
-          status: m.status === 'recognizing text' ? 'Recognizing text...' : m.status,
-          progress: m.progress,
-        });
-      }
-    },
+  onProgress?.({
+    status: "Loading image...",
+    progress: 0.05,
   });
 
-  try {
-    const ret = await worker.recognize(preprocessed);
-    await worker.terminate();
+  const image =
+    await loadImage(file);
 
-    const cleaned = cleanExtractedText(ret.data.text);
-    return {
-      text: cleaned,
-      confidence: ret.data.confidence,
-    };
-  } catch (error) {
-    await worker.terminate();
-    throw error;
-  }
+  onProgress?.({
+    status: "Preprocessing image...",
+    progress: 0.15,
+  });
+
+  const canvas =
+    preprocessImage(image);
+
+  onProgress?.({
+    status: "Running OCR...",
+    progress: 0.25,
+  });
+
+  const result =
+    await recognizeCanvas(
+      canvas,
+      (progress) => {
+        onProgress?.({
+          status:
+            progress.status,
+          progress:
+            0.25 +
+            progress.progress * 0.7,
+        });
+      }
+    );
+
+  const quality =
+    calculateOCRQuality(
+      result.text,
+      result.confidence
+    );
+
+  onProgress?.({
+    status:
+      quality < 50
+        ? "OCR completed with low confidence."
+        : "OCR complete",
+    progress: 1,
+  });
+
+  return result;
 }
