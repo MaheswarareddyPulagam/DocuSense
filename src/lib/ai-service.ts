@@ -314,7 +314,7 @@ ${text.slice(0, 30000)}
        * Internal value only.
        * This does NOT expose the API key or model to the UI.
        */
-      generatedBy: "ai",
+      generatedBy: "gemini-ai",
 
       generatedAt: new Date().toISOString(),
     };
